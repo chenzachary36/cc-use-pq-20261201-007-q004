@@ -41,3 +41,35 @@ python3 -m campusguard gateway --db local/north.sqlite enroll north-edge --key l
 ## 存档与状态核对
 
 `control backup --output <存档路径>` 生成一致性副本，`control --db <存档路径> inspect-archive` 验证引用、策略摘要和收录边界，已有文件不会被覆盖。控制端可用 `checkup-request` 请求网关给出独立的短时状态证明，网关用 `checkup-reply` 回传，控制端通过 `checkup-verify` 比较网关实际已见代际、本地已确认上传和收录流水。状态证明只提供诊断，不补造正常策略签收或通讯证据。存档用于调查和比对。
+
+## 签发与报送身份分离转换
+
+旧部署用每网关一把共享密钥同时承担两个方向的 HMAC。转换后两类权力由不同的 Ed25519 非对称签名身份承载（实现见 `identities.py`，仅依赖标准库并以 RFC 8032 测试向量核验）：
+
+* 控制端持有一把签名私钥，仅用于签发策略、信任包和收录凭证；网关只保存其公钥。
+* 每台网关持有自己的报送私钥，仅用于签名观测与回执；控制端只保存其公钥。
+* 任一报送密钥泄露都不能产生被网关信任的控制端签发凭据，反之亦然。
+
+转换按校区、按网关分批进行，每台网关经历三个可核对状态：
+
+1. `legacy`：未安装信任包，沿用旧共享密钥的 v1 信封，照常工作。
+2. `cutover`：网关已确认新信任。新报文一律 v2；同时为该网关冻结一个**可核验的旧报文收尾序号** `cutoff_sequence`，只接受该范围内尚未收录的真实 v1 旧报文。重送命中已收录指纹时返回原凭证，不占用新序号；超出范围的旧格式报文拒绝。已转换设备拒绝任何旧格式的新下发，迟到的旧认证材料不会让它退回旧信任。
+3. `retired`：旧队列补齐、网关回送新信任确认后，由操作人显式关闭旧信任，此后一切 v1 报文都被拒绝。
+
+```sh
+python3 -m campusguard new-signer local/keys/controller.signer --public local/keys/controller.public
+python3 -m campusguard new-signer local/keys/north-report.signer
+# 网关侧导出转换请求（内含新报送公钥与本地旧报文收尾序号）
+python3 -m campusguard exchange send-trust-request --db local/north.sqlite \
+    --key local/keys/north-edge.secret --report-key local/keys/north-report.signer --folder local/exchange
+# 控制端核验请求并签发信任包
+python3 -m campusguard exchange take-trust-request --db local/control.sqlite \
+    --key local/keys/north-edge.secret --signing-key local/keys/controller.signer \
+    --input local/exchange/trust-request.*.json --folder local/exchange
+# 网关安装信任包并回送 trust_ack
+python3 -m campusguard exchange take-trust-bundle --db local/north.sqlite \
+    --key local/keys/north-edge.secret --report-key local/keys/north-report.signer \
+    --controller-public local/keys/controller.public --input local/exchange/trust-bundle.*.json
+```
+
+转换后的策略导出、报文收录和状态核对需要额外提供 `--signing-key`（控制端）或 `--report-key`（网关）。断网校区回来时，cutoff 范围内的旧 v1 报文可与新 v2 报文同批交付，控制端按序号连续收录。运维通过 `control trust-fleet`、`control trust-progress <网关>` 和网关 `trust-status` 区分三种状态及旧队列待补数量，用 `control trust-retire` 与网关 `trust-retire` 在收尾完成后退役旧信任。所有演练密钥与报文均可在本地用 `new-signer` 合成，不接触真实网络。

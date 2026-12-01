@@ -84,6 +84,10 @@ def health_row(tx: Tx, node) -> dict:
         "heartbeat_observed_age": age,
         "heartbeat_trust": attached,
         "open_findings": unresolved,
+        "trust_state": node["trust_state"],
+        "cutoff_sequence": node["cutoff_sequence"],
+        "legacy_outstanding": max(0, node["cutoff_sequence"] - node["stream_head"]),
+        "trust_acknowledged_at": node["trust_acknowledged_at"],
     }
 
 
@@ -135,6 +139,13 @@ def explain(tx: Tx, code: str, sequence: int) -> dict:
             "sequence": sequence, "kind": "ack", "outcome": response["state"],
             "delivery": releases.plan_view(delivery), "observed_at": row["claimed_at"],
             "recorded_at": row["received_at"],
+        }
+    if row["kind"] == "trust_ack":
+        return {
+            "sequence": sequence, "kind": "trust_ack", "outcome": "trust_acknowledged",
+            "observed_at": row["claimed_at"], "recorded_at": row["received_at"],
+            "replayed": response.get("replayed", False),
+            "cutoff_sequence": response.get("cutoff_sequence"),
         }
     findings = tx.rows("SELECT id,code,state,detail FROM finding WHERE gateway=? AND sequence=? ORDER BY id", (code, sequence))
     return {

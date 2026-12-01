@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import ipaddress
 
-from .. import codec as c, policy, wire
+from .. import codec as c, identities as idn, policy, wire
 from ..gateway import messages
 from ..storage import Tx, unpack
-from . import inventory, ledger, releases
+from . import inventory, ledger, migration, releases
 
 FUTURE_TOLERANCE = 30
 
@@ -111,13 +111,29 @@ def stream_position(tx: Tx, gateway, packet: dict, fingerprint: str):
     return None
 
 
-def receive_batch(tx: Tx, code: str, payload: object, key: bytes) -> dict:
+def _send_confirmation(tx: Tx, code: str, items: list[dict], legacy_key: bytes,
+                       controller: idn.Signer | None) -> dict:
+    receipts = [{key: row[key] for key in ("sequence", "fingerprint")} for row in items]
+    record = migration.record(tx, code)
+    if record is None:
+        return wire.send({
+            "kind": "upload_confirmation", "gateway": code, "receipts": receipts,
+        }, "controller", legacy_key)
+    if controller is None:
+        raise c.Rejected("controller_key_required", "转换后的网关需要控制端签名私钥来出具收录凭证")
+    return wire.send_v2({
+        "kind": "upload_confirmation", "gateway": code, "receipts": receipts,
+    }, "controller", controller, record["controller_key_id"])
+
+
+def receive_batch(tx: Tx, code: str, payload: object, key: bytes,
+                  controller: idn.Signer | None = None) -> dict:
     envelopes = wire.bounded_batch(payload)
-    inventory.verified_gateway(tx, code, key)
+    gateway = inventory.verified_gateway(tx, code, key)
     items = []
     for signed in envelopes:
         gateway = inventory.gateway_record(tx, code)
-        event = messages.parse(wire.receive(signed, "gateway", key))
+        event = messages.parse(migration.verify_gateway_envelope(tx, code, signed, key))
         if event["gateway"] != code:
             raise c.Rejected("wrong_gateway", "报文网关与上传范围不同")
         fingerprint = c.digest(signed)
@@ -125,7 +141,9 @@ def receive_batch(tx: Tx, code: str, payload: object, key: bytes) -> dict:
         if replay:
             items.append(replay)
             continue
-        if event["kind"] == "ack":
+        if event["kind"] == "trust_ack":
+            outcome = migration.acknowledge(tx, event)
+        elif event["kind"] == "ack":
             outcome = releases.acknowledge(tx, gateway, event)
         elif event["kind"] == "heartbeat":
             outcome = classify_heartbeat(tx, gateway, event)
@@ -140,8 +158,5 @@ def receive_batch(tx: Tx, code: str, payload: object, key: bytes) -> dict:
         tx.run("UPDATE gateway SET stream_head=?,last_observed=max(last_observed,?) WHERE code=?",
                (event["sequence"], event["at"], code))
         items.append(answer)
-    confirmation = wire.send({
-        "kind": "upload_confirmation", "gateway": code,
-        "receipts": [{key: row[key] for key in ("sequence", "fingerprint")} for row in items],
-    }, "controller", key)
+    confirmation = _send_confirmation(tx, code, items, key, controller)
     return {"gateway": code, "receipts": items, "confirmation": confirmation}

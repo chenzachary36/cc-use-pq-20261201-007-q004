@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import hmac
 
-from .. import codec as c, policy, wire
+from .. import codec as c, identities as idn, policy, wire
 from ..storage import Tx, unpack
-from . import inventory, ledger
+from . import inventory, ledger, migration
 
 
 def release_record(tx: Tx, name: str):
@@ -128,7 +128,8 @@ def schedule(tx: Tx, name: str, targets: list[str] | None = None) -> dict:
     return {"release": name, "deliveries": roster}
 
 
-def packet(tx: Tx, code: str, generation: int, key: bytes) -> dict:
+def packet(tx: Tx, code: str, generation: int, key: bytes,
+           controller: idn.Signer | None = None) -> dict:
     inventory.verified_gateway(tx, code, key)
     row = deployment(tx, code, generation)
     if row is None:
@@ -136,7 +137,15 @@ def packet(tx: Tx, code: str, generation: int, key: bytes) -> dict:
     if row["state"] not in {"pending", "applied"}:
         raise c.Rejected("deployment_settled", "该代际已关闭或遭拒")
     body = unpack(row["body"])
-    return wire.send({"kind": "manifest", "manifest": body, "digest": row["digest"]}, "controller", key)
+    envelope_body = {"kind": "manifest", "manifest": body, "digest": row["digest"]}
+    record = migration.record(tx, code)
+    if record is None:
+        return wire.send(envelope_body, "controller", key)
+    if controller is None:
+        raise c.Rejected("controller_key_required", "转换后的网关需要控制端签名私钥来签发策略")
+    if not hmac.compare_digest(idn.controller_key_id(controller.public), record["controller_key_id"]):
+        raise c.Rejected("controller_mismatch", "控制端签名身份与该网关信任包中的身份不一致")
+    return wire.send_v2(envelope_body, "controller", controller, record["controller_key_id"])
 
 
 def latest(tx: Tx, code: str) -> dict:

@@ -14,6 +14,23 @@ CREATE TABLE IF NOT EXISTS appliance (
     hold INTEGER NOT NULL DEFAULT 0 CHECK(hold IN (0,1))
 ) STRICT;
 
+-- 转换后的新信任锚。未安装信任包时该表为空，网关处于 legacy 状态。
+CREATE TABLE IF NOT EXISTS trust (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    state TEXT NOT NULL CHECK(state IN ('cutover','retired')),
+    controller_public TEXT NOT NULL,
+    controller_public_fingerprint TEXT NOT NULL,
+    controller_key_id TEXT NOT NULL,
+    report_public TEXT NOT NULL,
+    report_public_fingerprint TEXT NOT NULL,
+    report_key_id TEXT NOT NULL,
+    legacy_key_id TEXT NOT NULL,
+    cutoff_sequence INTEGER NOT NULL CHECK(cutoff_sequence >= 0),
+    installed_at INTEGER NOT NULL,
+    retired_at INTEGER,
+    bundle_fingerprint TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS installed (
     generation INTEGER PRIMARY KEY,
     expected_parent INTEGER NOT NULL,

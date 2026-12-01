@@ -20,7 +20,7 @@ def enforcement(tx: Tx, node, body: dict | None, observed: dict) -> policy.Decis
     return policy.CompiledPolicy(body).decide(observed, tx.now)
 
 
-def capture(tx: Tx, key: bytes, observations) -> dict:
+def capture(tx: Tx, key: bytes, observations, report_key: bytes | None = None) -> dict:
     node = delivery.verify_appliance(tx, key)
     batch = c.many(policy.flow, 1, 80)(observations)
     scope = snapshot(tx, node)
@@ -30,13 +30,13 @@ def capture(tx: Tx, key: bytes, observations) -> dict:
         packet = delivery.append(tx, node, key, "flow", {
             "generation": scope[0], "digest": scope[1], "flow": item,
             "actual": "allow" if decision.allow else "deny",
-        })
+        }, report_key)
         reports.append({"sequence": packet["payload"]["sequence"], **decision.payload()})
         node = delivery.appliance(tx)
     return {"gateway": node["code"], "decisions": reports}
 
 
-def ingest_decisions(tx: Tx, key: bytes, observations) -> dict:
+def ingest_decisions(tx: Tx, key: bytes, observations, report_key: bytes | None = None) -> dict:
     def observed(value):
         return c.object_of(value, {"flow": policy.flow, "actual": c.choice("allow", "deny")})
 
@@ -47,7 +47,7 @@ def ingest_decisions(tx: Tx, key: bytes, observations) -> dict:
     for record in batch:
         packet = delivery.append(tx, node, key, "flow", {
             "generation": generation, "digest": digest, **record,
-        })
+        }, report_key)
         sequences.append(packet["payload"]["sequence"])
         node = delivery.appliance(tx)
     return {"gateway": node["code"], "sequences": sequences}
@@ -61,20 +61,20 @@ def evaluate(tx: Tx, key: bytes, raw) -> dict:
     return {"gateway": node["code"], "generation": generation, "digest": digest, **choice.payload()}
 
 
-def heartbeat(tx: Tx, key: bytes) -> dict:
+def heartbeat(tx: Tx, key: bytes, report_key: bytes | None = None) -> dict:
     node = delivery.verify_appliance(tx, key)
     generation, digest, _ = snapshot(tx, node)
     packet = delivery.append(tx, node, key, "heartbeat", {
         "generation": generation, "digest": digest,
         "state": "local_hold" if node["hold"] else "healthy",
-    })
+    }, report_key)
     return {"sequence": packet["payload"]["sequence"]}
 
 
-def enter_hold(tx: Tx, key: bytes) -> dict:
+def enter_hold(tx: Tx, key: bytes, report_key: bytes | None = None) -> dict:
     node = delivery.verify_appliance(tx, key)
     if node["hold"]:
         return {**delivery.view(node), "replayed": True}
     tx.run("UPDATE appliance SET hold=1 WHERE id=1")
-    marker = heartbeat(tx, key)
+    marker = heartbeat(tx, key, report_key)
     return {**delivery.view(delivery.appliance(tx)), "replayed": False, "outbox_sequence": marker["sequence"]}

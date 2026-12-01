@@ -8,9 +8,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import checkup, codec as c, courier_cli, wire
-from .control import catalog, coverage, evidence, inventory, ledger, preview, releases, reports, review, snapshot, triage, watch
-from .gateway import delivery, inspection
+from . import checkup, codec as c, courier_cli, identities as idn, wire
+from .control import catalog, coverage, evidence, inventory, ledger, migration, preview, releases, reports, review, snapshot, triage, watch
+from .gateway import delivery, inspection, trust
 from .storage import Storage
 
 PAGE = c.integer(1, 100)
@@ -45,6 +45,8 @@ def flag(name, **kwargs):
 
 FILE = flag("--input", required=True, help="UTF-8 JSON 文件，使用 - 从标准输入读取")
 KEY = flag("--key", type=Path, required=True, help="网关独立的本地通讯密钥")
+SIGNING_KEY = flag("--signing-key", type=Path, help="控制端 Ed25519 签名私钥文件")
+REPORT_KEY = flag("--report-key", type=Path, help="本网关 Ed25519 报送私钥文件")
 CODE = flag("code", type=identifier)
 GEN = flag("generation", type=numeric(c.seq))
 NAME = flag("name", type=identifier)
@@ -100,11 +102,13 @@ def inspect_history(tx, args):
 
 
 def upload(tx, args):
-    return evidence.receive_batch(tx, args.code, read(args.input), wire.read_key(args.key))
+    return evidence.receive_batch(tx, args.code, read(args.input), wire.read_key(args.key),
+                                  _optional_signer(args.signing_key))
 
 
 def plan_packet(tx, args):
-    return releases.packet(tx, args.code, args.generation, wire.read_key(args.key))
+    return releases.packet(tx, args.code, args.generation, wire.read_key(args.key),
+                           _optional_signer(args.signing_key))
 
 
 def dump_batches(tx, args):
@@ -112,24 +116,36 @@ def dump_batches(tx, args):
 
 
 def edit_hold(tx, args):
-    return inspection.enter_hold(tx, wire.read_key(args.key))
+    return inspection.enter_hold(tx, wire.read_key(args.key), _optional_report_key(args))
 
 
 def capture(tx, args):
-    return inspection.capture(tx, wire.read_key(args.key), read(args.input))
+    return inspection.capture(tx, wire.read_key(args.key), read(args.input), _optional_report_key(args))
 
 
 def capture_external(tx, args):
-    return inspection.ingest_decisions(tx, wire.read_key(args.key), read(args.input))
+    return inspection.ingest_decisions(tx, wire.read_key(args.key), read(args.input),
+                                       _optional_report_key(args))
 
 
 def apply_packet(tx, args):
     message = read(args.input)
-    return delivery.apply(tx, message, wire.read_key(args.key), refuse=args.refuse)
+    return delivery.apply(tx, message, wire.read_key(args.key), refuse=args.refuse,
+                          report_key=_optional_report_key(args))
 
 
 def confirm(tx, args):
     return delivery.synchronize(tx, read(args.input), wire.read_key(args.key))
+
+
+def _optional_signer(argument):
+    return None if argument is None else idn.read_signer(argument)
+
+
+def _optional_report_key(args):
+    if getattr(args, "report_key", None) is None:
+        return None
+    return idn.read_signer(args.report_key).seed
 
 
 @dataclass(frozen=True)
@@ -170,9 +186,14 @@ CONTROL = {
     "review-history": Command(lambda t, a: review.past(t, a.name, a.code, a.after, a.limit),
                               "列出历史复核及撤销", (NAME, CODE, AFTER, LIMIT)),
     "schedule": Command(schedule, "分配网关下发代际", (NAME, flag("--gateway", action="append", type=identifier)), True),
-    "packet": Command(plan_packet, "导出签名的完整策略", (CODE, GEN, KEY)),
+    "packet": Command(plan_packet, "导出签名的完整策略", (CODE, GEN, KEY, SIGNING_KEY)),
     "status": Command(lambda t, a: releases.latest(t, a.code), "查看实际确认与待下发状态", (CODE,)),
-    "upload": Command(upload, "收录网关报文并回送签名收录凭证", (CODE, FILE, KEY), True),
+    "upload": Command(upload, "收录网关报文并回送签名收录凭证", (CODE, FILE, KEY, SIGNING_KEY), True),
+    "trust-progress": Command(lambda t, a: migration.progress(t, a.code), "查看单台网关的信任转换与旧队列收尾进度", (CODE,)),
+    "trust-fleet": Command(lambda t, a: migration.fleet_progress(t, a.after or "", a.limit),
+                           "按网关列出信任转换阶段与旧报文待补数量", (ID_AFTER, LIMIT)),
+    "trust-retire": Command(lambda t, a: migration.retire(t, a.code), "在旧队列补齐后退役该网关的旧共享签发能力",
+                            (CODE,), True),
     "receipt": Command(lambda t, a: reports.describe_receipt(t, a.code, a.sequence),
                        "查询一次收录及裁决", (CODE, flag("sequence", type=numeric(c.seq)))),
     "evidence-detail": Command(lambda t, a: watch.explain(t, a.code, a.sequence),
@@ -207,9 +228,11 @@ CONTROL = {
     "summary": Command(lambda t, a: reports.overview(t, a.code, a.start, a.end), "查询指定时间段收录与例外", (
         CODE, flag("start", type=numeric(c.stamp)), flag("end", type=numeric(c.stamp)),
     )),
-    "checkup-request": Command(lambda t, a: checkup.request(t, a.code, wire.read_key(a.key), a.purpose, a.lifetime),
+    "checkup-request": Command(lambda t, a: checkup.request(t, a.code, wire.read_key(a.key), a.purpose,
+                                                            a.lifetime, _optional_signer(a.signing_key)),
                                "发出限时的网关状态核对",
-                               (CODE, KEY, flag("--purpose", choices=("delivery", "archive"), default="delivery"),
+                               (CODE, KEY, SIGNING_KEY,
+                                flag("--purpose", choices=("delivery", "archive"), default="delivery"),
                                 flag("--lifetime", default=600, type=numeric(c.integer(60, checkup.CHALLENGE_MAX)))), True),
     "checkup-verify": Command(lambda t, a: checkup.verify(t, read(a.input), wire.read_key(a.key)),
                               "验证一次实时状态证明并记录对比结果", (FILE, KEY), True),
@@ -220,29 +243,39 @@ CONTROL = {
 }
 GATEWAY_COMMANDS = {
     "enroll": Command(lambda t, a: delivery.enroll(t, a.code, wire.read_key(a.key)), "登记本地网关及通讯密钥", (CODE, KEY), True),
-    "status": Command(lambda t, a: delivery.view(delivery.verify_appliance(t, wire.read_key(a.key))),
-                      "查看本地策略代际和收录进度", (KEY,)),
+    "status": Command(lambda t, a: {**delivery.view(delivery.verify_appliance(t, wire.read_key(a.key))),
+                                    **trust.status(t)},
+                      "查看本地策略代际、收录进度与信任转换状态", (KEY,)),
     "apply": Command(apply_packet, "核对并应用收到的策略，或登记明确拒绝",
-                     (FILE, KEY, flag("--refuse", action="store_true")), True),
+                     (FILE, KEY, REPORT_KEY, flag("--refuse", action="store_true")), True),
     "evaluate": Command(lambda t, a: inspection.evaluate(t, wire.read_key(a.key), read(a.input)),
                         "给出当前策略对一条通讯元数据的裁决", (FILE, KEY), True),
-    "sample": Command(capture, "以实际策略裁决一批合成通讯并保留签名证据", (FILE, KEY), True),
-    "record": Command(capture_external, "收录受信任执行端提供的实际通讯裁决", (FILE, KEY), True),
-    "heartbeat": Command(lambda t, a: inspection.heartbeat(t, wire.read_key(a.key)),
-                         "确认本地已见代际及运行状态", (KEY,), True),
-    "hold": Command(edit_hold, "关闭本地放行直至成功应用下一版策略", (KEY,), True),
-    "checkup-reply": Command(lambda t, a: checkup.respond(t, read(a.input), wire.read_key(a.key)),
-                             "在当前网关签出与请求关联的状态证明", (FILE, KEY), True),
+    "sample": Command(capture, "以实际策略裁决一批合成通讯并保留签名证据", (FILE, KEY, REPORT_KEY), True),
+    "record": Command(capture_external, "收录受信任执行端提供的实际通讯裁决", (FILE, KEY, REPORT_KEY), True),
+    "heartbeat": Command(lambda t, a: inspection.heartbeat(t, wire.read_key(a.key), _optional_report_key(a)),
+                         "确认本地已见代际及运行状态", (KEY, REPORT_KEY), True),
+    "hold": Command(edit_hold, "关闭本地放行直至成功应用下一版策略", (KEY, REPORT_KEY), True),
+    "checkup-reply": Command(lambda t, a: checkup.respond(t, read(a.input), wire.read_key(a.key),
+                                                          _optional_report_key(a)),
+                             "在当前网关签出与请求关联的状态证明", (FILE, KEY, REPORT_KEY), True),
     "outbox": Command(dump_batches, "导出尚未确认收录的报文", (KEY, LIMIT)),
     "confirm": Command(confirm, "核验收录凭证并清理本地已上传报文", (KEY, FILE), True),
+    "trust-status": Command(lambda t, a: trust.status(t), "查看本地信任转换阶段与旧报文收尾范围", (KEY,), False),
+    "trust-retire": Command(lambda t, a: trust.retire(t), "旧队列补齐后关闭本地旧信任", (KEY,), True),
 }
 
 
 def parser():
     command = argparse.ArgumentParser(description="实训网络出站策略与通讯证据工具")
     modes = command.add_subparsers(dest="mode", required=True)
-    keys = modes.add_parser("new-key", help="创建一个新的网关密钥文件")
+    keys = modes.add_parser("new-key", help="创建一个新的网关共享密钥文件")
     keys.add_argument("output", type=Path)
+    signer_keys = modes.add_parser("new-signer", help="创建一把 Ed25519 签名私钥并可导出公钥")
+    signer_keys.add_argument("output", type=Path)
+    signer_keys.add_argument("--public", type=Path, help="同时写出的公钥文件路径")
+    public_only = modes.add_parser("export-public", help="从 Ed25519 私钥导出签名公钥文件")
+    public_only.add_argument("key", type=Path)
+    public_only.add_argument("--output", type=Path, required=True)
     for name, operations in (("control", CONTROL), ("gateway", GATEWAY_COMMANDS)):
         parser = modes.add_parser(name, help="控制端操作" if name == "control" else "网关操作")
         parser.add_argument("--db", required=True, type=Path)
@@ -267,6 +300,18 @@ def execute(args, now: int):
     if args.mode == "new-key":
         wire.make_key(args.output)
         return {"written": True}
+    if args.mode == "new-signer":
+        signer = idn.Signer.generate()
+        idn.write_signer(args.output, signer)
+        answer = {"written": True, "fingerprint": signer.fingerprint}
+        if args.public is not None:
+            idn.write_public(args.public, signer.public)
+            answer["public"] = str(args.public)
+        return answer
+    if args.mode == "export-public":
+        signer = idn.read_signer(args.key)
+        idn.write_public(args.output, signer.public)
+        return {"written": True, "fingerprint": signer.fingerprint}
     store = Storage(args.db, args.mode)
     if args.action == "init":
         store.initialize()

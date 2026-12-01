@@ -6,6 +6,18 @@ ACK_REASONS = ("installed", "operator_refusal", "expired")
 HEARTBEAT_STATES = ("healthy", "local_hold")
 
 
+def trust_ack(value):
+    return c.object_of(value, {
+        "kind": c.choice("trust_ack"),
+        "gateway": c.identifier,
+        "sequence": c.seq,
+        "at": c.stamp,
+        "report_key_id": c.hexdigest,
+        "bundle_fingerprint": c.hexdigest,
+        "cutoff_sequence": c.integer(0, c.MAX_INT),
+    })
+
+
 def ack(value):
     result = c.object_of(value, {
         "kind": c.choice("ack"),
@@ -61,7 +73,7 @@ def parse(payload):
     kind = payload.get("kind")
     if type(kind) is not str:
         raise c.bad("需要网关报文类型")
-    variants = {"ack": ack, "flow": observed, "heartbeat": heartbeat}
+    variants = {"ack": ack, "flow": observed, "heartbeat": heartbeat, "trust_ack": trust_ack}
     if kind not in variants:
         raise c.bad("无法识别的网关报文类型")
     validated = variants[kind](payload)

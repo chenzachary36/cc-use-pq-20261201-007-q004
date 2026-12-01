@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from campusguard import codec, wire
-from campusguard.control import catalog, evidence, releases, review
-from campusguard.gateway import delivery, inspection
+from campusguard import codec, identities, wire
+from campusguard.control import catalog, evidence, migration, releases, review
+from campusguard.gateway import delivery, inspection, trust
 from campusguard.storage import Storage
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/training.json"
@@ -89,13 +89,13 @@ class Lab(unittest.TestCase):
         with self.control.transact(now, writable=False) as tx:
             return releases.packet(tx, code, generation, KEYS[code])
 
-    def node_apply(self, message, now=START, code=NORTH, refuse=False):
+    def node_apply(self, message, now=START, code=NORTH, refuse=False, report_key=None):
         with self.nodes[code].transact(now) as tx:
-            return delivery.apply(tx, message, KEYS[code], refuse=refuse)
+            return delivery.apply(tx, message, KEYS[code], refuse=refuse, report_key=report_key)
 
-    def send(self, packets, now=START, code=NORTH):
+    def send(self, packets, now=START, code=NORTH, controller=None):
         with self.control.transact(now) as tx:
-            return evidence.receive_batch(tx, code, packets, KEYS[code])
+            return evidence.receive_batch(tx, code, packets, KEYS[code], controller)
 
     def queued(self, now=START, code=NORTH):
         with self.nodes[code].transact(now, writable=False) as tx:
@@ -119,17 +119,55 @@ class Lab(unittest.TestCase):
         self.flush(now, code)
         return generation
 
-    def sample(self, now, items, code=NORTH):
+    def sample(self, now, items, code=NORTH, report_key=None):
         with self.nodes[code].transact(now) as tx:
-            return inspection.capture(tx, KEYS[code], items)
+            return inspection.capture(tx, KEYS[code], items, report_key)
 
-    def external(self, now, actual, example, code=NORTH):
+    def external(self, now, actual, example, code=NORTH, report_key=None):
         with self.nodes[code].transact(now) as tx:
-            return inspection.ingest_decisions(tx, KEYS[code], [{"actual": actual, "flow": example}])
+            return inspection.ingest_decisions(tx, KEYS[code], [{"actual": actual, "flow": example}], report_key)
 
-    def heartbeat(self, now, code=NORTH):
+    def heartbeat(self, now, code=NORTH, report_key=None):
         with self.nodes[code].transact(now) as tx:
-            return inspection.heartbeat(tx, KEYS[code])
+            return inspection.heartbeat(tx, KEYS[code], report_key)
 
     def sign_change(self, signed, code=NORTH, **changes):
         return wire.send({**signed["payload"], **changes}, "gateway", KEYS[code])
+
+    def controller_signer(self, code="controller"):
+        import hashlib
+        return hashlib.sha256(b"controller-seed:" + code.encode()).digest()
+
+    def report_signer(self, code=NORTH):
+        import hashlib
+        return hashlib.sha256(b"report-seed:" + code.encode()).digest()
+
+    def begin_cutover(self, code=NORTH, now=START):
+        """完整走一遍转换请求与信任包安装，返回两侧签名身份。"""
+        from campusguard import exchange
+        controller_seed = self.controller_signer()
+        report_seed = self.report_signer(code)
+        controller = identities.Signer.from_seed(controller_seed)
+        with self.nodes[code].transact(now, writable=False) as tx:
+            node = delivery.verify_appliance(tx, KEYS[code])
+            signer = identities.Signer.from_seed(report_seed)
+            body = {
+                "kind": "trust_request", "gateway": node["code"],
+                "cutoff_sequence": node["stream_head"],
+                "report_public": signer.public.hex(),
+                "report_key_id": identities.report_key_id(signer.public, node["code"]),
+                "legacy_key_id": node["key_id"], "requested_at": tx.now,
+            }
+            request = wire.send_v2(body, "gateway", signer, body["report_key_id"])
+        with self.control.transact(now) as tx:
+            accepted = migration.accept_request(tx, request, controller)
+        with self.nodes[code].transact(now) as tx:
+            installed = trust.install(tx, accepted["bundle"], controller.public, KEYS[code])
+            node = delivery.appliance(tx)
+            record = trust.row(tx)
+            delivery.append(tx, node, KEYS[code], "trust_ack", {
+                "report_key_id": record["report_key_id"],
+                "bundle_fingerprint": record["bundle_fingerprint"],
+                "cutoff_sequence": record["cutoff_sequence"],
+            }, report_seed)
+        return controller_seed, report_seed, request, accepted, installed

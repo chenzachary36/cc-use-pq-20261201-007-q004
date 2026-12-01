@@ -23,7 +23,28 @@ CREATE TABLE IF NOT EXISTS gateway (
     last_observed INTEGER NOT NULL DEFAULT 0,
     reconcile INTEGER NOT NULL DEFAULT 0 CHECK(reconcile IN (0,1)),
     active_plan INTEGER,
+    trust_state TEXT NOT NULL DEFAULT 'legacy' CHECK(trust_state IN ('legacy','cutover','retired')),
+    cutoff_sequence INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_sequence >= 0),
+    report_key_id TEXT,
+    trust_acknowledged_at INTEGER,
     FOREIGN KEY(code, active_plan) REFERENCES deployment(gateway, generation)
+) STRICT;
+
+-- 每台网关的签名身份转换账本，记录可核验的旧报文收尾范围。
+CREATE TABLE IF NOT EXISTS trust_migration (
+    gateway TEXT PRIMARY KEY REFERENCES gateway(code),
+    state TEXT NOT NULL CHECK(state IN ('cutover','retired')),
+    requested_cutoff INTEGER NOT NULL CHECK(requested_cutoff >= 0),
+    cutoff_sequence INTEGER NOT NULL CHECK(cutoff_sequence >= 0),
+    report_public TEXT NOT NULL,
+    report_key_id TEXT NOT NULL UNIQUE,
+    controller_key_id TEXT NOT NULL,
+    legacy_key_id TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    bundle_fingerprint TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    acknowledged_at INTEGER,
+    retired_at INTEGER
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS segment (

@@ -87,7 +87,7 @@ def arrival_progress(tx: Tx, code: str, after: int, through: int | None, limit: 
         items.append({
             "sequence": receipt["sequence"], "kind": receipt["kind"], "observed_at": receipt["claimed_at"],
             "received_at": receipt["received_at"], "delay_seconds": receipt["received_at"] - receipt["claimed_at"],
-            "state": outcome["state"], "fingerprint": outcome["fingerprint"],
+            "state": outcome.get("state"), "fingerprint": outcome["fingerprint"],
         })
     return {"gateway": code, "through": boundary, "results": items,
             "next": items[-1]["sequence"] if len(rows) > limit else None}

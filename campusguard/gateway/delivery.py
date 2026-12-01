@@ -4,6 +4,7 @@ import hmac
 
 from .. import codec as c, policy, wire
 from ..storage import Tx, unpack
+from . import trust
 
 MAX_PENDING = 5000
 MAX_EXPORT = 100
@@ -38,20 +39,23 @@ def enroll(tx: Tx, code: str, key: bytes) -> dict:
     return view(appliance(tx))
 
 
-def append(tx: Tx, node, key: bytes, kind: str, fields: dict) -> dict:
+def append(tx: Tx, node, key: bytes, kind: str, fields: dict, report_key: bytes | None = None) -> dict:
     capacity = MAX_PENDING + int(kind == "heartbeat" and fields.get("state") == "local_hold")
     if node["stream_head"] - node["acknowledged"] >= capacity:
         raise c.Rejected("outbox_full", "本地报文待上传已满，请先同步")
     sequence = c.seq(node["stream_head"] + 1)
     packet = {"kind": kind, "gateway": node["code"], "sequence": sequence, "at": tx.now, **fields}
-    envelope = wire.send(packet, "gateway", key)
+    envelope = trust.send_outgoing(tx, packet, key, report_key)
     tx.run("INSERT INTO outbox VALUES (?,?,?,?,?)", (sequence, kind, tx.now, c.dump(envelope), c.digest(envelope)))
     tx.run("UPDATE appliance SET stream_head=? WHERE id=1", (sequence,))
     return envelope
 
 
-def manifest_packet(message, key: bytes) -> tuple[dict, str]:
-    signed = wire.receive(message, "controller", key)
+def manifest_packet(message, key: bytes, tx: Tx | None = None) -> tuple[dict, str]:
+    if tx is None:
+        signed = wire.receive(message, "controller", key)
+    else:
+        signed = trust.open_controller(tx, message, key)
     packet = c.object_of(signed, {"kind": c.choice("manifest"), "manifest": policy.manifest, "digest": c.hexdigest})
     body = packet["manifest"]
     if c.canonical(packet) != c.canonical(signed) or not hmac.compare_digest(c.digest(body), packet["digest"]):
@@ -65,9 +69,9 @@ def current(tx: Tx, node):
     return tx.one("SELECT * FROM installed WHERE generation=?", (node["generation"],))
 
 
-def apply(tx: Tx, signed, key: bytes, *, refuse: bool = False) -> dict:
+def apply(tx: Tx, signed, key: bytes, *, refuse: bool = False, report_key: bytes | None = None) -> dict:
     node = verify_appliance(tx, key)
-    body, fingerprint = manifest_packet(signed, key)
+    body, fingerprint = manifest_packet(signed, key, tx)
     if body["gateway"] != node["code"]:
         raise c.Rejected("wrong_gateway", "策略不属于该网关")
     generation = body["generation"]
@@ -101,7 +105,7 @@ def apply(tx: Tx, signed, key: bytes, *, refuse: bool = False) -> dict:
     ack = append(tx, node, key, "ack", {
         "generation": generation, "parent": body["parent"], "digest": fingerprint,
         "result": result, "reason": reason,
-    })
+    }, report_key)
     return {
         "generation": generation, "result": result, "replayed": False,
         "current_generation": generation if allowed else node["generation"], "outbox_sequence": ack["payload"]["sequence"],
@@ -121,7 +125,7 @@ def receipt_item(value):
 
 def synchronize(tx: Tx, signed, key: bytes) -> dict:
     node = verify_appliance(tx, key)
-    envelope = wire.receive(signed, "controller", key)
+    envelope = trust.open_controller(tx, signed, key)
     batch = c.object_of(envelope, {
         "kind": c.choice("upload_confirmation"), "gateway": c.identifier,
         "receipts": c.many(receipt_item, 1, MAX_EXPORT, distinct=True),
